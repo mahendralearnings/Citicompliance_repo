@@ -1,0 +1,105 @@
+version: "3.9"
+
+services:
+
+  # ─── PostgreSQL + pgvector (mirrors AWS RDS Aurora in production) ───────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: citicompli_postgres
+    environment:
+      POSTGRES_DB: citicompli
+      POSTGRES_USER: citicompli
+      POSTGRES_PASSWORD: citicompli_dev
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init_postgres.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U citicompli"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ─── Elasticsearch (BM25 — mirrors OpenSearch on AWS in production) ─────────
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.3
+    container_name: citicompli_es
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - "9200:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -s http://localhost:9200/_cluster/health | grep -q '\"status\":\"green\"\\|\"status\":\"yellow\"'"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  # ─── Neo4j (knowledge graph — mirrors AWS Neptune in production) ─────────────
+  neo4j:
+    image: neo4j:5.25-community
+    container_name: citicompli_neo4j
+    environment:
+      NEO4J_AUTH: neo4j/citicompli_dev
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_security_procedures_unrestricted: apoc.*
+    ports:
+      - "7474:7474"   # Browser UI
+      - "7687:7687"   # Bolt protocol
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+    healthcheck:
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p citicompli_dev 'RETURN 1'"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+
+  # ─── Redis (agent long-term memory + conversation cache) ────────────────────
+  redis:
+    image: redis:7.4-alpine
+    container_name: citicompli_redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ─── CitiCompli API (v1/v2/v3 FastAPI) ──────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: citicompli_api
+    env_file: .env
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - ./src:/app/src
+      - ./scripts:/app/scripts
+    command: uvicorn citicompli.api.main:app --host 0.0.0.0 --port 8000 --reload
+
+volumes:
+  postgres_data:
+  es_data:
+  neo4j_data:
+  neo4j_logs:
+  redis_data:
